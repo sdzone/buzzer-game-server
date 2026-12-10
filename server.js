@@ -49,6 +49,7 @@ const io = new Server(server, {
 });
 
 // ---- Game state (kept in memory) -------------------------------------
+let mode = 'teams';        // 'teams' or 'solo' (every student plays alone)
 let teams = [];            // ['Red', 'Blue', ...]
 let scores = {};           // { Red: 0, Blue: 10 }
 const players = new Map(); // pid -> { pid, name, team, selfie, socketId, online, rtt, rtts }
@@ -62,6 +63,25 @@ let lastChallenge = null;  // results of the last challenge
 
 const now = () => Date.now();
 const byRt = (a, b) => a.rt - b.rt || a.arrivedAt - b.arrivedAt;
+
+const solo = () => mode === 'solo';
+/* the key used to lock a team (teams mode) or one student (solo mode) out of a re-opened buzzer */
+function lockKey(p) { return solo() ? 'p:' + p.pid : p.team; }
+function lockName(k) { return k.startsWith('p:') ? ((players.get(k.slice(2)) || {}).name || '') : k; }
+/* give points to a team, or to the student in solo mode */
+function award(e, n) {
+  if (solo()) { const p = players.get(e.pid); if (p) p.points = (p.points || 0) + n; return true; }
+  if (!Object.prototype.hasOwnProperty.call(scores, e.team)) return false;
+  scores[e.team] += n;
+  return true;
+}
+function leaders(limit) {
+  return [...players.values()].filter((p) => (p.points || 0) !== 0 || (p.stats && p.stats.answered))
+    .map((p) => ({ pid: p.pid, name: p.name, points: p.points || 0, correct: p.stats ? p.stats.correct : 0,
+      avgRt: p.stats && p.stats.correct ? Math.round(p.stats.rtSum / p.stats.correct) : null }))
+    .sort((a, b) => b.points - a.points || b.correct - a.correct || (a.avgRt || 1e9) - (b.avgRt || 1e9))
+    .slice(0, limit);
+}
 
 function onlineCount() {
   let n = 0;
@@ -109,11 +129,11 @@ function publicRound() {
     readTime: round.readTime,
     winner: round.winner ? entryPublic(round.winner, round.phase === 'closed') : null,
     judged: round.judged || null,
-    lockedTeams: [...round.lockedTeams],
+    lockedTeams: [...round.lockedTeams].map(lockName),
   };
 }
 function state() {
-  return { teams, scores, round: publicRound(), online: onlineCount(), lastResult, final: lastFinal, played,
+  return { mode, gameOn: solo() || teams.length > 0, teams, scores, leaders: solo() ? leaders(10) : null, round: publicRound(), online: onlineCount(), lastResult, final: lastFinal, played,
     challenge: challenge ? { id: challenge.id, count: challenge.problems.length, remainingMs: Math.max(0, challenge.endAt - now()) } : null,
     challengeEnd: !challenge && lastChallenge ? lastChallenge : null };
 }
@@ -127,8 +147,8 @@ function emitToPids(pids, ev, data) {
   for (const pid of pids) { const s = socketOf(pid); if (s) s.emit(ev, data); }
 }
 function waitReason(p) {
-  if (teams.length && !teams.includes(p.team)) return 'team';
-  if (round && round.lockedTeams.has(p.team)) return 'locked';
+  if (!solo() && teams.length && !teams.includes(p.team)) return 'team';
+  if (round && round.lockedTeams.has(lockKey(p))) return 'locked';
   return 'late';
 }
 function emitToNonEligible() {
@@ -142,8 +162,8 @@ function eligiblePids(excludeTeams) {
   const s = new Set();
   for (const p of players.values()) {
     if (!p.online) continue;
-    if (teams.length && !teams.includes(p.team)) continue;
-    if (excludeTeams && excludeTeams.has(p.team)) continue;
+    if (!solo() && teams.length && !teams.includes(p.team)) continue;
+    if (excludeTeams && excludeTeams.has(lockKey(p))) continue;
     s.add(p.pid);
   }
   return s;
@@ -155,7 +175,7 @@ function normSettings(st) {
     points: clampInt(st.points, 1, 1000, 10),
     penalty: clampInt(st.penalty, 0, 1000, 5),
     bonus: clampInt(st.bonus, 0, 1000, 5),
-    scoring: st.scoring === 'all' ? 'all' : 'fastest',
+    scoring: 'fastest', // only the fastest correct answer earns points
     readTime: clampNum(st.readTime, 0, 30, 3),
   };
 }
@@ -289,7 +309,11 @@ function showFinal() {
   let place = 0, prev = null;
   teamRank.forEach((t, i) => { if (t.score !== prev) { place = i + 1; prev = t.score; } t.place = place; });
   const ranking = playerRanking();
-  lastFinal = { teams: teamRank, top: ranking.slice(0, 5), played };
+  const soloRank = solo() ? leaders(1000) : null;
+  // ties are already broken by correct answers, then by average time
+  if (soloRank) soloRank.forEach((x, i) => { x.place = i + 1; });
+  lastFinal = solo() ? { mode, teams: [], players: soloRank.slice(0, 10), top: soloRank.slice(0, 10), count: soloRank.length, played }
+    : { mode, teams: teamRank, top: ranking.slice(0, 5), played };
   io.emit('final', lastFinal);
   for (const p of players.values()) {
     const s = socketOf(p.pid);
@@ -297,7 +321,9 @@ function showFinal() {
     const st = p.stats || freshStats();
     const tr = teamRank.find((t) => t.team === p.team);
     const idx = ranking.findIndex((r) => r.pid === p.pid);
+    const me = soloRank ? soloRank.find((r) => r.pid === p.pid) : null;
     s.emit('your-final', {
+      mode, points: p.points || 0, soloPlace: me ? me.place : null, soloCount: soloRank ? soloRank.length : 0,
       team: p.team, teamPlace: tr ? tr.place : null, teamScore: tr ? tr.score : null, teamsCount: teamRank.length,
       correct: st.correct, answered: st.answered, wins: st.wins,
       avgRt: st.correct ? Math.round(st.rtSum / st.correct) : null,
@@ -407,7 +433,7 @@ function startBuzz(st, reopen) {
   const locked = new Set();
   if (reopen && round && round.type === 'buzz') {
     round.lockedTeams.forEach((t) => locked.add(t));
-    if (round.winner) locked.add(round.winner.team);
+    if (round.winner) { const wp = players.get(round.winner.pid); locked.add(wp ? lockKey(wp) : round.winner.team); }
   }
   endRound();
   if (challenge) endChallenge();
@@ -417,7 +443,7 @@ function startBuzz(st, reopen) {
   round.eligible = eligiblePids(locked);
   round.phase = 'armed';
   const id = round.id;
-  const msg = { id, type: 'buzz', lockedTeams: [...locked] };
+  const msg = { id, type: 'buzz', lockedTeams: [...locked].map(lockName) };
   emitToPids(round.eligible, 'arm', msg);
   io.to('staff').emit('arm', msg);
   emitToNonEligible();
@@ -472,14 +498,16 @@ function judge(result) {
   if (!round || round.type !== 'buzz' || round.phase !== 'judging' || !round.winner) return;
   const team = round.winner.team;
   const delta = result === 'correct' ? round.points : -round.penalty;
-  if (Object.prototype.hasOwnProperty.call(scores, team)) scores[team] += delta;
-  if (result !== 'correct') round.lockedTeams.add(team);
+  award(round.winner, delta);
+  const wp = players.get(round.winner.pid);
+  if (result !== 'correct') round.lockedTeams.add(wp ? lockKey(wp) : team);
   const ws = stat(round.winner.pid);
   if (ws) { ws.answered++; if (result === 'correct') { ws.correct++; ws.wins++; ws.rtSum += round.winner.rt; } }
   if (result === 'correct') played++;
   round.phase = 'closed';
   round.judged = result;
-  const payload = { id: round.id, type: 'buzz', result, winner: entryPublic(round.winner), team, delta };
+  const payload = { id: round.id, type: 'buzz', mode, result, winner: entryPublic(round.winner), team, delta,
+    points: solo() && wp ? wp.points || 0 : null };
   lastResult = payload;
   io.emit('judged', payload);
   broadcastState();
@@ -492,9 +520,7 @@ function decideMcq(id) {
   const arr = [...round.entries.values()].filter((e) => e.correct && !e.invalid).sort(byRt);
   if (!arr.length) return;
   round.winner = arr[0];
-  if (round.scoring === 'fastest' && Object.prototype.hasOwnProperty.call(scores, round.winner.team)) {
-    scores[round.winner.team] += round.points;
-  }
+  if (round.scoring === 'fastest') award(round.winner, round.points);
   // The choice is NOT sent here, so the correct answer is not leaked early
   io.emit('winner', { id, type: 'mcq', winner: entryPublic(round.winner) });
   broadcastState();
@@ -520,17 +546,17 @@ function closeMcq(id) {
   if (round.winner) { const s = stat(round.winner.pid); if (s) s.wins++; }
   played++;
 
-  const teamGain = {};
-  const add = (team, n) => {
-    if (!Object.prototype.hasOwnProperty.call(scores, team)) return;
-    scores[team] += n;
-    teamGain[team] = (teamGain[team] || 0) + n;
+  const teamGain = {}, gain = {}; // gain: points per student (solo mode)
+  const note = (e, n) => {
+    if (solo()) gain[e.pid] = (gain[e.pid] || 0) + n;
+    else teamGain[e.team] = (teamGain[e.team] || 0) + n;
   };
+  const add = (e, n) => { if (award(e, n)) note(e, n); };
   if (round.scoring === 'all') {
-    correctSorted.forEach((e) => add(e.team, round.points));
-    if (round.winner && round.bonus) add(round.winner.team, round.bonus);
+    correctSorted.forEach((e) => add(e, round.points));
+    if (round.winner && round.bonus) add(round.winner, round.bonus);
   } else if (round.winner) {
-    teamGain[round.winner.team] = round.points; // already added in decideMcq
+    note(round.winner, round.points); // already added in decideMcq
   }
 
   const result = {
@@ -543,6 +569,10 @@ function closeMcq(id) {
     total: round.eligible.size,
     answered: entries.length,
     ranking: correctSorted.slice(0, 10).map((e) => entryPublic(e, true)),
+    // everyone who answered correctly, fastest first (the screen shows their photos)
+    correctAll: correctSorted.slice(0, 80).map((e) => ({ pid: e.pid, name: (players.get(e.pid) || {}).name || e.name, rt: Number.isFinite(e.rt) ? Math.round(e.rt) : null })),
+    mode,
+    gains: Object.entries(gain).map(([pid, n]) => ({ pid, name: (players.get(pid) || {}).name || '', n, points: (players.get(pid) || {}).points || 0 })),
     winner: round.winner ? entryPublic(round.winner, true) : null,
     teamGain,
     scoring: round.scoring,
@@ -563,6 +593,9 @@ function closeMcq(id) {
       rt: e && Number.isFinite(e.rt) ? Math.round(e.rt) : null,
       rank: (e && e.rank) || null,
       correctIndex: round.q.correct,
+      mode,
+      gain: solo() ? gain[pid] || 0 : null,
+      points: solo() ? (players.get(pid) || {}).points || 0 : null,
     });
   }
   broadcastState();
@@ -619,7 +652,7 @@ io.on('connection', (socket) => {
         socket.emit('round-wait', { id: round.id, reason: waitReason(p) });
       }
     }
-    if (typeof ack === 'function') ack({ ok: true, team: p.team, state: state(), eligible });
+    if (typeof ack === 'function') ack({ ok: true, team: p.team, points: p.points || 0, state: state(), eligible });
     if (challenge) socket.emit('challenge', challengePayload(challenge, pid));
   });
 
@@ -628,7 +661,7 @@ io.on('connection', (socket) => {
     if (!p) return;
     team = str(team, 30);
     const busy = round && round.phase !== 'closed' && round.eligible.has(p.pid);
-    if (!busy && (teams.includes(team) || teams.length === 0)) {
+    if (!busy && !solo() && (teams.includes(team) || teams.length === 0)) {
       p.team = team;
       io.to('staff').emit('player', staffPlayer(p));
     }
@@ -749,6 +782,19 @@ io.on('connection', (socket) => {
   };
 
   socket.on('start-game', admin((list, ack) => {
+    // list: ['Red','Blue'] for a team game, or { mode: 'solo' } for every student alone
+    const wantSolo = !!(list && !Array.isArray(list) && list.mode === 'solo');
+    if (list && !Array.isArray(list) && Array.isArray(list.teams)) list = list.teams;
+    if (wantSolo) {
+      endRound();
+      mode = 'solo'; teams = []; scores = {};
+      lastResult = null; lastFinal = null; played = 0;
+      for (const p of players.values()) { p.team = ''; p.points = 0; p.stats = freshStats(); const s = socketOf(p.pid); if (s) s.emit('team-set', ''); }
+      io.emit('idle');
+      io.to('staff').emit('players', [...players.values()].map(staffPlayer));
+      broadcastState();
+      return typeof ack === 'function' && ack({ ok: true });
+    }
     const names = [];
     (Array.isArray(list) ? list : []).forEach((n) => {
       n = str(n, 30);
@@ -756,6 +802,7 @@ io.on('connection', (socket) => {
     });
     if (names.length < 1) return typeof ack === 'function' && ack({ ok: false });
     endRound();
+    mode = 'teams';
     teams = names;
     scores = {};
     teams.forEach((t) => { scores[t] = 0; });
@@ -764,6 +811,7 @@ io.on('connection', (socket) => {
     played = 0;
     for (const p of players.values()) {
       if (!teams.includes(p.team)) p.team = '';
+      p.points = 0;
       p.stats = freshStats();
     }
     io.emit('idle');
@@ -774,7 +822,7 @@ io.on('connection', (socket) => {
 
   // If the server restarted, the teacher's browser restores teams + scores
   socket.on('restore', admin((d) => {
-    if (teams.length || !d || !Array.isArray(d.teams)) return;
+    if (solo() || teams.length || !d || !Array.isArray(d.teams)) return;
     teams = d.teams.map((t) => str(t, 30)).filter(Boolean).slice(0, MAX_TEAMS);
     scores = {};
     teams.forEach((t) => { scores[t] = clampInt(d.scores && d.scores[t], -100000, 100000, 0); });
@@ -811,7 +859,7 @@ io.on('connection', (socket) => {
     const p = d && players.get(d.pid);
     if (!p) return;
     const team = str(d.team, 30);
-    if (team && !teams.includes(team)) return;
+    if (solo() || (team && !teams.includes(team))) return;
     p.team = team;
     const s = socketOf(p.pid);
     if (s) s.emit('team-set', team);
