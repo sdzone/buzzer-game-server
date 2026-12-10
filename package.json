@@ -1,16 +1,16 @@
 {
   "name": "buzzer-game-server",
-  "version": "1.0.0",
-  "description": "Real-time buzzer game server",
+  "version": "3.0.0",
+  "description": "ICTWorld Quiz Buzzer real-time server - Created by Supun Dulanga",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
-    "express": "^4.18.2",
-    "socket.io": "^4.7.2"
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
   },
   "engines": {
-    "node": "18.x"
+    "node": ">=18"
   }
 }
